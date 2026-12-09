@@ -45,19 +45,48 @@ def submit_notebook(notebook: str, python_source: str, title: str, gpu: bool = F
         (p/"kernel-metadata.json").write_text(json.dumps({"id":slug(notebook),"title":title,"code_file":"main.py","language":"python","kernel_type":"script","is_private":True,"enable_gpu":gpu,"enable_internet":True,"dataset_sources":[],"competition_sources":[],"kernel_sources":[]}))
         return run(["kernels","push","-p",tmp])
 
-inner = mcp.streamable_http_app()
+# Public MCP exposes diagnostics only; private tools retain bearer authentication.
+from contextlib import AsyncExitStack
+from starlette.applications import Starlette
+from starlette.routing import Mount, Route
+
+public = FastMCP("GaggleMCP Diagnostics", stateless_http=True, json_response=True,
+                 host="0.0.0.0", streamable_http_path="/")
+
+@public.tool()
+def connection_status() -> dict:
+    """Check public MCP connectivity without accessing Kaggle credentials or data."""
+    return {"status": "ok", "service": "GaggleMCP", "access": "diagnostics-only"}
+
+mcp.settings.streamable_http_path = "/"
+private_app = mcp.streamable_http_app()
+public_app = public.streamable_http_app()
 
 class Auth:
     def __init__(self, app): self.app = app
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
-            if scope["path"] == "/health":
-                return await JSONResponse({"status":"ok"})(scope,receive,send)
-            expected = os.environ.get("MCP_ACCESS_TOKEN","")
-            headers = dict(scope["headers"])
-            supplied = headers.get(b"authorization",b"").decode(errors="replace")
-            if not expected or not hmac.compare_digest(supplied,"Bearer "+expected):
-                return await JSONResponse({"error":"Unauthorized"},status_code=401)(scope,receive,send)
-        await self.app(scope,receive,send)
+            expected = os.environ.get("MCP_ACCESS_TOKEN", "")
+            supplied = dict(scope["headers"]).get(b"authorization", b"").decode(errors="replace")
+            if not expected or not hmac.compare_digest(supplied, "Bearer " + expected):
+                return await JSONResponse({"error": "Unauthorized"}, status_code=401,
+                    headers={"WWW-Authenticate": "Bearer"})(scope, receive, send)
+        await self.app(scope, receive, send)
 
-app = Auth(inner)
+from contextlib import asynccontextmanager
+
+@asynccontextmanager
+async def lifespan(app):
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(mcp.session_manager.run())
+        await stack.enter_async_context(public.session_manager.run())
+        yield
+
+async def health(request):
+    return JSONResponse({"status": "ok"})
+
+app = Starlette(routes=[
+    Route("/health", health),
+    Mount("/public", app=public_app),
+    Mount("/mcp", app=Auth(private_app)),
+], lifespan=lifespan)
