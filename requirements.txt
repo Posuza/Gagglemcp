@@ -1,0 +1,4 @@
+mcp>=1.12,<2
+kaggle>=1.7
+starlette
+uvicorn
