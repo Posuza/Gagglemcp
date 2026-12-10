@@ -6,7 +6,7 @@ import json
 import base64
 from pathlib import Path
 from fastmcp import FastMCP
-from fastmcp.server.auth.providers.github import GitHubProvider
+from private_oauth import PrivateOAuth
 from fastmcp.server.dependencies import get_access_token
 from fastmcp.exceptions import ToolError
 from starlette.requests import Request
@@ -18,13 +18,7 @@ allowed_login = os.environ["GITHUB_ALLOWED_LOGIN"].strip().casefold()
 if not base_url.startswith("https://") or not allowed_login:
     raise RuntimeError("Configure HTTPS MCP_PUBLIC_URL and GITHUB_ALLOWED_LOGIN")
 
-auth = GitHubProvider(
-    client_id=os.environ["GITHUB_OAUTH_CLIENT_ID"],
-    client_secret=os.environ["GITHUB_OAUTH_CLIENT_SECRET"],
-    base_url=base_url,
-    required_scopes=["read:user"],
-    jwt_signing_key=os.environ["MCP_JWT_SIGNING_KEY"],
-)
+auth = PrivateOAuth(base_url, allowed_login)
 
 mcp = FastMCP("Kaggle Motion Studio", auth=auth)
 
@@ -110,7 +104,7 @@ def save_dataset(dataset: str, title: str, files: dict[str, str], new_version: b
             return run(["datasets", "version", "-p", tmp, "-m", message])
         return run(["datasets", "create", "-p", tmp])
 
-# FastMCP exposes OAuth discovery, authorization, registration and token routes.
+# FastMCP exposes OAuth discovery, authorization and token routes.
 @mcp.custom_route("/health", methods=["GET"])
 async def health(request: Request):
     return JSONResponse({"status": "ok"})
