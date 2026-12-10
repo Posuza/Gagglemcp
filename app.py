@@ -56,14 +56,23 @@ def list_datasets() -> dict:
 
 @mcp.tool()
 def submit_notebook(notebook: str, python_source: str, title: str, gpu: bool = False, dataset_sources: list[str] | None = None, kernel_sources: list[str] | None = None) -> dict:
-    """Submit a private Python script notebook, optionally requesting GPU and attaching datasets or other notebook outputs."""
+    """Submit a private Python script notebook, optionally requesting GPU and attaching datasets or other notebook outputs. Legacy callers may use kernel:owner/slug in dataset_sources."""
     import json
     if len(python_source) > 200000:
         raise ValueError("Source too large")
+    datasets = []
+    kernels = [slug(x) for x in (kernel_sources or [])]
+    for source in (dataset_sources or []):
+        if source.startswith("kernel:"):
+            kernels.append(slug(source.removeprefix("kernel:")))
+        else:
+            datasets.append(slug(source))
+    datasets = list(dict.fromkeys(datasets))
+    kernels = list(dict.fromkeys(kernels))
     with tempfile.TemporaryDirectory() as tmp:
         p = Path(tmp)
         (p/"main.py").write_text(python_source)
-        (p/"kernel-metadata.json").write_text(json.dumps({"id":slug(notebook),"title":title,"code_file":"main.py","language":"python","kernel_type":"script","is_private":True,"enable_gpu":gpu,**({"machine_shape":"NvidiaTeslaT4"} if gpu else {}),"enable_internet":True,"dataset_sources":[slug(x) for x in (dataset_sources or [])],"competition_sources":[],"kernel_sources":[slug(x) for x in (kernel_sources or [])]}))
+        (p/"kernel-metadata.json").write_text(json.dumps({"id":slug(notebook),"title":title,"code_file":"main.py","language":"python","kernel_type":"script","is_private":True,"enable_gpu":gpu,**({"machine_shape":"NvidiaTeslaT4"} if gpu else {}),"enable_internet":True,"dataset_sources":datasets,"competition_sources":[],"kernel_sources":kernels}))
         args = ["kernels","push","-p",tmp]
         if gpu:
             args.extend(["--accelerator", "NvidiaTeslaT4"])
