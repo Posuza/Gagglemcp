@@ -85,22 +85,13 @@ def save_dataset(dataset: str, title: str, files: dict[str, str], new_version: b
             return run(["datasets", "version", "-p", tmp, "-m", message])
         return run(["datasets", "create", "-p", tmp])
 
-# Public MCP exposes diagnostics only; private tools retain bearer authentication.
+# Single authenticated MCP endpoint.
 from contextlib import AsyncExitStack
 from starlette.applications import Starlette
 from starlette.routing import Mount, Route
 
-public = FastMCP("GaggleMCP Diagnostics", stateless_http=True, json_response=True,
-                 host="0.0.0.0", streamable_http_path="/")
-
-@public.tool()
-def connection_status() -> dict:
-    """Check public MCP connectivity without accessing Kaggle credentials or data."""
-    return {"status": "ok", "service": "GaggleMCP", "access": "diagnostics-only"}
-
 mcp.settings.streamable_http_path = "/"
 private_app = mcp.streamable_http_app()
-public_app = public.streamable_http_app()
 
 class Auth:
     def __init__(self, app): self.app = app
@@ -119,7 +110,6 @@ from contextlib import asynccontextmanager
 async def lifespan(app):
     async with AsyncExitStack() as stack:
         await stack.enter_async_context(mcp.session_manager.run())
-        await stack.enter_async_context(public.session_manager.run())
         yield
 
 async def health(request):
@@ -127,6 +117,5 @@ async def health(request):
 
 app = Starlette(routes=[
     Route("/health", health),
-    Mount("/public", app=public_app),
     Mount("/mcp", app=Auth(private_app)),
 ], lifespan=lifespan)
