@@ -16,7 +16,7 @@ from mcp.server.auth.provider import (
 )
 from mcp.server.auth.settings import ClientRegistrationOptions
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
-from starlette.responses import RedirectResponse, HTMLResponse, PlainTextResponse
+from starlette.responses import RedirectResponse, PlainTextResponse
 from starlette.routing import Route
 
 SCOPE = "read:user"
@@ -98,15 +98,20 @@ class PrivateOAuth(OAuthProvider):
             return PlainTextResponse("Invalid or expired login", status_code=400)
         browser = secrets.token_urlsafe(32)
         tx["browser"] = browser
-        # Explicit confirmation protects against silently authorizing another party's login.
-        response = HTMLResponse(
-            '<!doctype html><title>GaggleMCP authorization</title>'
-            '<h1>Connect private GaggleMCP to ChatGPT</h1>'
-            '<p>Allow ChatGPT to access your Kaggle notebooks and datasets?</p>'
-            '<form method="post" action="/auth/continue">'
-            '<input type="hidden" name="state" value="' + state + '">'
-            '<button type="submit">Authorize with GitHub</button></form>',
-            headers={"Cache-Control":"no-store", "Content-Security-Policy":"default-src 'none'; form-action 'self'; frame-ancestors 'none'", "Referrer-Policy":"no-referrer"}
+        challenge = base64.urlsafe_b64encode(
+            hashlib.sha256(tx["verifier"].encode()).digest()
+        ).decode().rstrip("=")
+        response = RedirectResponse(
+            "https://github.com/login/oauth/authorize?" + urlencode({
+                "client_id": self.github_id,
+                "redirect_uri": self.github_callback,
+                "scope": SCOPE,
+                "state": state,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+            }),
+            status_code=303,
+            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
         )
         response.set_cookie("__Host-gaggle_oauth", browser, secure=True, httponly=True,
                             samesite="lax", max_age=300, path="/")
@@ -115,20 +120,6 @@ class PrivateOAuth(OAuthProvider):
     def bound(self, request, tx):
         cookie = request.cookies.get("__Host-gaggle_oauth", "")
         return bool(tx and tx["browser"] and hmac.compare_digest(cookie, tx["browser"]))
-
-    async def continue_login(self, request):
-        self.prune()
-        form = await request.form()
-        state = str(form.get("state", ""))
-        tx = self.pending.get(state)
-        if not self.bound(request, tx):
-            return PlainTextResponse("Invalid login", status_code=400)
-        challenge = base64.urlsafe_b64encode(hashlib.sha256(tx["verifier"].encode()).digest()).decode().rstrip("=")
-        return RedirectResponse("https://github.com/login/oauth/authorize?" + urlencode({
-            "client_id": self.github_id, "redirect_uri": self.github_callback,
-            "scope": SCOPE, "state": state, "code_challenge": challenge,
-            "code_challenge_method": "S256",
-        }), status_code=303, headers={"Cache-Control":"no-store"})
 
     async def github_return(self, request):
         self.prune()
@@ -217,6 +208,5 @@ class PrivateOAuth(OAuthProvider):
     def get_routes(self, mcp_path=None):
         return super().get_routes(mcp_path) + [
             Route("/auth/start", self.start, methods=["GET"]),
-            Route("/auth/continue", self.continue_login, methods=["POST"]),
             Route("/auth/callback", self.github_return, methods=["GET"]),
         ]
