@@ -3,6 +3,8 @@ import re
 import hmac
 import subprocess
 import tempfile
+import json
+import base64
 from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 from starlette.responses import JSONResponse
@@ -34,7 +36,7 @@ def list_datasets() -> dict:
     return run(["datasets","list","--mine"])
 
 @mcp.tool()
-def submit_notebook(notebook: str, python_source: str, title: str, gpu: bool = False) -> dict:
+def submit_notebook(notebook: str, python_source: str, title: str, gpu: bool = False, dataset_sources: list[str] | None = None) -> dict:
     """Submit a Python script notebook for execution, optionally requesting GPU."""
     import json
     if len(python_source) > 200000:
@@ -42,8 +44,46 @@ def submit_notebook(notebook: str, python_source: str, title: str, gpu: bool = F
     with tempfile.TemporaryDirectory() as tmp:
         p = Path(tmp)
         (p/"main.py").write_text(python_source)
-        (p/"kernel-metadata.json").write_text(json.dumps({"id":slug(notebook),"title":title,"code_file":"main.py","language":"python","kernel_type":"script","is_private":True,"enable_gpu":gpu,"enable_internet":True,"dataset_sources":[],"competition_sources":[],"kernel_sources":[]}))
+        (p/"kernel-metadata.json").write_text(json.dumps({"id":slug(notebook),"title":title,"code_file":"main.py","language":"python","kernel_type":"script","is_private":True,"enable_gpu":gpu,"enable_internet":True,"dataset_sources":[slug(x) for x in (dataset_sources or [])],"competition_sources":[],"kernel_sources":[]}))
         return run(["kernels","push","-p",tmp])
+
+@mcp.tool()
+def notebook_output(notebook: str) -> dict:
+    """Retrieve notebook output manifest and small text files, including logs when available."""
+    with tempfile.TemporaryDirectory() as tmp:
+        result = run(["kernels", "output", slug(notebook), "-p", tmp])
+        files = []
+        for p in Path(tmp).rglob("*"):
+            if p.is_file() and not p.is_symlink():
+                entry = {"name": str(p.relative_to(tmp)), "bytes": p.stat().st_size}
+                if p.suffix.lower() in {".txt", ".log", ".json", ".csv"} and p.stat().st_size <= 32000:
+                    entry["text"] = p.read_text(errors="replace")
+                files.append(entry)
+                if len(files) >= 100:
+                    break
+        return {"result": result, "files": files}
+
+@mcp.tool()
+def dataset_files(dataset: str) -> dict:
+    """List files in an accessible Kaggle dataset."""
+    return run(["datasets", "files", slug(dataset)])
+
+@mcp.tool()
+def save_dataset(dataset: str, title: str, files: dict[str, str], new_version: bool = False, message: str = "Update files") -> dict:
+    """Create a private dataset or publish a new version from small UTF-8 text files."""
+    identifier = slug(dataset)
+    if not files or len(files) > 30 or sum(len(v.encode()) for v in files.values()) > 500000:
+        raise ValueError("Supply 1-30 text files totaling at most 500 KB")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for name, value in files.items():
+            if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,100}", name) or name == "dataset-metadata.json":
+                raise ValueError("Invalid filename")
+            (root / name).write_text(value, encoding="utf-8")
+        (root / "dataset-metadata.json").write_text(json.dumps({"title": title, "id": identifier, "licenses": [{"name": "other"}]}))
+        if new_version:
+            return run(["datasets", "version", "-p", tmp, "-m", message])
+        return run(["datasets", "create", "-p", tmp])
 
 # Public MCP exposes diagnostics only; private tools retain bearer authentication.
 from contextlib import AsyncExitStack
