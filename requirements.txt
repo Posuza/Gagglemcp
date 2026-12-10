@@ -1,5 +1,8 @@
-fastmcp>=2.14,<3
+fastmcp==2.14.5
 kaggle>=1.7
 starlette
 uvicorn
 six>=1.16,<2
+PyJWT>=2.10,<3
+httpx>=0.28,<1
+python-multipart>=0.0.22,<1
