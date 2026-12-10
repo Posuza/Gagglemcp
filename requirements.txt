@@ -2,3 +2,4 @@ fastmcp>=2.14,<3
 kaggle>=1.7
 starlette
 uvicorn
+six>=1.16,<2
