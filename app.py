@@ -1,17 +1,42 @@
 import os
 import re
-import hmac
 import subprocess
 import tempfile
 import json
 import base64
 from pathlib import Path
-from mcp.server.fastmcp import FastMCP
+from fastmcp import FastMCP
+from fastmcp.server.auth.providers.github import GitHubProvider
+from fastmcp.server.dependencies import get_access_token
+from fastmcp.exceptions import ToolError
+from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-mcp = FastMCP("Kaggle Motion Studio", stateless_http=True, json_response=True, host="0.0.0.0", port=int(os.environ.get("PORT","10000")))
+# OAuth credentials must be supplied in the Render environment, never in Git.
+base_url = os.environ["MCP_PUBLIC_URL"].rstrip("/")
+allowed_login = os.environ["GITHUB_ALLOWED_LOGIN"].strip().casefold()
+if not base_url.startswith("https://") or not allowed_login:
+    raise RuntimeError("Configure HTTPS MCP_PUBLIC_URL and GITHUB_ALLOWED_LOGIN")
+
+auth = GitHubProvider(
+    client_id=os.environ["GITHUB_OAUTH_CLIENT_ID"],
+    client_secret=os.environ["GITHUB_OAUTH_CLIENT_SECRET"],
+    base_url=base_url,
+    required_scopes=["read:user"],
+    jwt_signing_key=os.environ["MCP_JWT_SIGNING_KEY"],
+)
+
+mcp = FastMCP("Kaggle Motion Studio", auth=auth)
+
+def require_owner():
+    token = get_access_token()
+    login = (token.claims or {}).get("login") if token else None
+    if not isinstance(login, str) or login.casefold() != allowed_login:
+        raise ToolError("This private Kaggle server is restricted to its owner.")
+
 
 def run(args, cwd=None):
+    require_owner()
     p = subprocess.run(["kaggle", *args], cwd=cwd, capture_output=True, text=True, timeout=90)
     return {"ok": p.returncode == 0, "output": (p.stdout + p.stderr)[-16000:]}
 
@@ -85,37 +110,9 @@ def save_dataset(dataset: str, title: str, files: dict[str, str], new_version: b
             return run(["datasets", "version", "-p", tmp, "-m", message])
         return run(["datasets", "create", "-p", tmp])
 
-# Single authenticated MCP endpoint.
-from contextlib import AsyncExitStack
-from starlette.applications import Starlette
-from starlette.routing import Mount, Route
-
-mcp.settings.streamable_http_path = "/"
-private_app = mcp.streamable_http_app()
-
-class Auth:
-    def __init__(self, app): self.app = app
-    async def __call__(self, scope, receive, send):
-        if scope["type"] == "http":
-            expected = os.environ.get("MCP_ACCESS_TOKEN", "")
-            supplied = dict(scope["headers"]).get(b"authorization", b"").decode(errors="replace")
-            if not expected or not hmac.compare_digest(supplied, "Bearer " + expected):
-                return await JSONResponse({"error": "Unauthorized"}, status_code=401,
-                    headers={"WWW-Authenticate": "Bearer"})(scope, receive, send)
-        await self.app(scope, receive, send)
-
-from contextlib import asynccontextmanager
-
-@asynccontextmanager
-async def lifespan(app):
-    async with AsyncExitStack() as stack:
-        await stack.enter_async_context(mcp.session_manager.run())
-        yield
-
-async def health(request):
+# FastMCP exposes OAuth discovery, authorization, registration and token routes.
+@mcp.custom_route("/health", methods=["GET"])
+async def health(request: Request):
     return JSONResponse({"status": "ok"})
 
-app = Starlette(routes=[
-    Route("/health", health),
-    Mount("/mcp", app=Auth(private_app)),
-], lifespan=lifespan)
+app = mcp.http_app(path="/mcp", stateless_http=True)
